@@ -1,6 +1,7 @@
 ﻿using MtgProxyPrinterEs.Models;
 using Newtonsoft.Json;
 using System.Net.Http;
+using System.Text.RegularExpressions;
 
 namespace MtgProxyPrinterEs.Services
 {
@@ -31,6 +32,19 @@ namespace MtgProxyPrinterEs.Services
             client.DefaultRequestHeaders.Add("User-Agent", "MtgProxyPrinter/1.0");
             client.DefaultRequestHeaders.Add("Accept", "application/json");
             return client;
+        }
+
+        /// <summary>
+        /// Normalizes double-faced card names to the format expected by Scryfall.
+        ///
+        /// This is primarily intended for split cards and aftermath cards,
+        /// where different deck exporters may use "/", "//", or "///"
+        /// as separators. All variants are converted to Scryfall's
+        /// canonical " // " separator.
+        /// </summary>
+        private static string NormalizeSplitCardName(string name)
+        {
+            return Regex.Replace(name.Trim(), @"\s*/+\s*", " // ");
         }
 
         /// <summary>
@@ -137,18 +151,45 @@ namespace MtgProxyPrinterEs.Services
         /// Searches Scryfall for an exact card name in a specific language.
         /// Uses the "!" prefix for exact name matching to avoid partial matches.
         /// Returns the first result or null if not found.
+        /// 
+        /// [fix] The unexpected result occurs when a preparation card is found first
+        /// example "Emeritus of Conflict" found by "Lightning Bolt".
+        /// Added FirstOrDefault predicate to check the card name
         /// </summary>
         private async Task<ScryfallCard?> SearchByNameAndLangAsync(string name, string lang)
         {
             try
             {
-                var query = Uri.EscapeDataString($"!\"{name}\" lang:{lang}");
+                var normalized = NormalizeSplitCardName(name);
+                var query = Uri.EscapeDataString($"!\"{normalized}\" lang:{lang}");
                 var response = await GetSearchAsync($"cards/search?q={query}");
                 if (!response.IsSuccessStatusCode) return null;
 
                 var json = await response.Content.ReadAsStringAsync();
                 var result = JsonConvert.DeserializeObject<ScryfallSearchResult>(json);
-                return result?.Data?.FirstOrDefault();
+                var cards = result?.Data;
+                if (cards == null) return null;
+                // Exact match with full card name (primary)
+                var exactMatch = cards.FirstOrDefault(
+                    x => x.Name.Equals(
+                        normalized,
+                        StringComparison.OrdinalIgnoreCase
+                    )
+                );
+                if (exactMatch != null)
+                {
+                    return exactMatch;
+                }
+
+                // Fallback to match with face name
+                return cards.FirstOrDefault(
+                    x => x.CardFaces?.Any(
+                        f => f.Name.Equals(
+                            normalized,
+                            StringComparison.OrdinalIgnoreCase
+                        )
+                    ) == true
+                );
             }
             catch { return null; }
         }
@@ -172,29 +213,19 @@ namespace MtgProxyPrinterEs.Services
 
         /// <summary>
         /// Fetches all available printings of a card across all sets and languages.
-        /// Strategy:
-        /// 1. Search for the English version of the card to get its prints_search_uri.
-        /// 2. Use that URI with &include_multilingual=true to get all language variants.
         /// Only returns printings that have a valid image URL.
+        /// 
+        /// [fix] Does not re-search by card name
+        /// because the caller already has baseCard (entry.SelectedPrint).
         /// </summary>
-        /// <param name="cardName">English card name to look up.</param>
-        public async Task<List<ScryfallCard>> GetAllPrintsAsync(string cardName)
+        /// <param name="baseCard">Selected Card.</param>
+        public async Task<List<ScryfallCard>> GetAllPrintsAsync(ScryfallCard baseCard)
         {
             var allPrints = new List<ScryfallCard>();
             try
             {
-                // Step 1: Get the base English card to retrieve prints_search_uri
-                var query = Uri.EscapeDataString($"!\"{cardName}\" lang:en");
-                var response = await GetSearchAsync($"cards/search?q={query}");
-                if (!response.IsSuccessStatusCode) return allPrints;
-
-                var json = await response.Content.ReadAsStringAsync();
-                var result = JsonConvert.DeserializeObject<ScryfallSearchResult>(json);
-                var baseCard = result?.Data?.FirstOrDefault();
-
-                if (baseCard?.PrintsSearchUri == null) return allPrints;
-
-                // Step 2: Fetch all printings including multilingual versions
+                if (baseCard.PrintsSearchUri == null) return allPrints;
+                // Fetch all printings including multilingual versions
                 var printsResponse = await GetSearchAsync(baseCard.PrintsSearchUri + "&include_multilingual=true");
                 if (!printsResponse.IsSuccessStatusCode) return allPrints;
 
