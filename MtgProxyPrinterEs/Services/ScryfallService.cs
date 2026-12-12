@@ -111,10 +111,13 @@ namespace MtgProxyPrinterEs.Services
         }
 
         /// <summary>
-        /// Searches for a card using a three-step fallback strategy:
-        /// 1. Search by name in the preferred language.
-        /// 2. If not found, fall back to English.
-        /// 3. If still not found and set+number are provided, fetch the exact printing.
+        /// Searches for a card by name and selects the best matching printing.
+        ///
+        /// Search results include printings in all available languages. Selection
+        /// prioritizes the requested language, then English, and finally the first
+        /// available match. A full card-name match takes priority over a card-face
+        /// name match. If name search fails, set code and collector number are used
+        /// as a final fallback when both are provided.
         /// </summary>
         /// <param name="name">Card name to search for.</param>
         /// <param name="setCode">Optional set code (e.g. "M21").</param>
@@ -126,72 +129,125 @@ namespace MtgProxyPrinterEs.Services
             string? collectorNumber = null,
             string preferredLanguage = "en")
         {
-            // Step 1: Try preferred language
-            var preferred = await SearchByNameAndLangAsync(name, preferredLanguage);
-            if (preferred != null) return preferred;
+            var normalized = NormalizeSplitCardName(name);
+            var cards = await SearchCardsByNameAsync(normalized);
 
-            // Step 2: Fall back to English if preferred language failed
-            if (preferredLanguage != "en")
+            if (cards != null)
             {
-                var en = await SearchByNameAndLangAsync(name, "en");
-                if (en != null) return en;
+                // Prefer cards whose complete name matches the requested name.
+                var exactMatches = GetExactMatches(cards, normalized);
+                if (exactMatches.Count > 0)
+                {
+                    return SelectPreferredLanguage(exactMatches, preferredLanguage);
+                }
+
+                // If no complete-name match exists, check individual card faces.
+                var faceMatches = GetFaceMatches(cards, normalized);
+                if (faceMatches.Count > 0)
+                {
+                    return SelectPreferredLanguage(faceMatches, preferredLanguage);
+                }
             }
 
-            // Step 3: Last resort — fetch exact printing by set + collector number
-            if (!string.IsNullOrEmpty(setCode) && !string.IsNullOrEmpty(collectorNumber))
+            // Last resort: retrieve the exact printing when set and collector number are available.
+            if (!string.IsNullOrEmpty(setCode) &&
+                !string.IsNullOrEmpty(collectorNumber))
             {
                 var exact = await GetCardBySetAndNumberAsync(setCode, collectorNumber);
-                if (exact != null) return exact;
+                if (exact != null)
+                    return exact;
             }
 
             return null;
         }
 
         /// <summary>
-        /// Searches Scryfall for an exact card name in a specific language.
-        /// Uses the "!" prefix for exact name matching to avoid partial matches.
-        /// Returns the first result or null if not found.
-        /// 
-        /// [fix] The unexpected result occurs when a preparation card is found first
-        /// example "Emeritus of Conflict" found by "Lightning Bolt".
-        /// Added FirstOrDefault predicate to check the card name
+        /// Searches Scryfall for all printings matching the exact card name.
+        /// unique=prints keeps separate printings, and include_multilingual=true
+        /// includes printings in other languages so the caller can select the
+        /// preferred language from the complete set of returned candidates.
         /// </summary>
-        private async Task<ScryfallCard?> SearchByNameAndLangAsync(string name, string lang)
+        /// <param name="normalized">Card name normalized to Scryfall's " // " separator.</param>
+        /// <returns>Matching printings, or null if the request fails.</returns>
+        private async Task<List<ScryfallCard>?> SearchCardsByNameAsync(string normalized)
         {
             try
             {
-                var normalized = NormalizeSplitCardName(name);
-                var query = Uri.EscapeDataString($"!\"{normalized}\" lang:{lang}");
-                var response = await GetSearchAsync($"cards/search?q={query}");
-                if (!response.IsSuccessStatusCode) return null;
+                var query = Uri.EscapeDataString($"!\"{normalized}\"");
+                var url = $"cards/search?q={query}&unique=prints&include_multilingual=true";
+                var response = await GetSearchAsync(url);
+
+                if (!response.IsSuccessStatusCode)
+                    return null;
 
                 var json = await response.Content.ReadAsStringAsync();
                 var result = JsonConvert.DeserializeObject<ScryfallSearchResult>(json);
-                var cards = result?.Data;
-                if (cards == null) return null;
-                // Exact match with full card name (primary)
-                var exactMatch = cards.FirstOrDefault(
-                    x => x.Name.Equals(
-                        normalized,
-                        StringComparison.OrdinalIgnoreCase
-                    )
-                );
-                if (exactMatch != null)
-                {
-                    return exactMatch;
-                }
 
-                // Fallback to match with face name
-                return cards.FirstOrDefault(
-                    x => x.CardFaces?.Any(
+                return result?.Data;
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        /// <summary>
+        /// Selects a candidate printing in the requested language.
+        /// If that language is unavailable, selects an English printing.
+        /// Just to be safe, if English is also unavailable, returns the first candidate.
+        /// </summary>
+        private static ScryfallCard? SelectPreferredLanguage(
+            List<ScryfallCard> candidates,
+            string preferredLanguage)
+        {
+            var preferred = candidates.FirstOrDefault(
+                x => x.Lang.Equals(
+                    preferredLanguage,
+                    StringComparison.OrdinalIgnoreCase));
+
+            if (preferred != null)
+                return preferred;
+
+            var english = candidates.FirstOrDefault(
+                x => x.Lang.Equals(
+                    "en",
+                    StringComparison.OrdinalIgnoreCase));
+
+            if (english != null)
+                return english;
+
+            return candidates.FirstOrDefault();
+        }
+
+        /// <summary>
+        /// Returns cards whose complete card name exactly matches the requested name.
+        /// </summary>
+        private static List<ScryfallCard> GetExactMatches(
+            IEnumerable<ScryfallCard> cards,
+            string normalized)
+        {
+            return cards
+                .Where(x => x.Name.Equals(
+                    normalized,
+                    StringComparison.OrdinalIgnoreCase))
+                .ToList();
+        }
+
+        /// <summary>
+        /// Returns cards where at least one face name exactly matches the requested name.
+        /// </summary>
+        private static List<ScryfallCard> GetFaceMatches(
+            IEnumerable<ScryfallCard> cards,
+            string normalized)
+        {
+            return cards
+                .Where(x =>
+                    x.CardFaces?.Any(
                         f => f.Name.Equals(
                             normalized,
-                            StringComparison.OrdinalIgnoreCase
-                        )
-                    ) == true
-                );
-            }
-            catch { return null; }
+                            StringComparison.OrdinalIgnoreCase)
+                    ) == true)
+                .ToList();
         }
 
         /// <summary>
